@@ -1,0 +1,212 @@
+# =============================================================================
+# MedSpaceAgent Configuration
+# Paper: MedSpaceAgent: Training-Free Tool-Grounded Spatial Reasoning for Medical VQA
+# =============================================================================
+
+# ── Experiment ────────────────────────────────────────────────────────────────
+experiment:
+  name: "medspaceagent_slake"
+  output_dir: "./outputs"
+  seed: 42
+  device: "cuda"            # "cuda" | "cpu" | "cuda:0"
+  mixed_precision: "bf16"   # "no" | "fp16" | "bf16"
+
+# ── Model / Backbone ──────────────────────────────────────────────────────────
+model:
+  # LLM planner + answer generator (frozen in training-free mode)
+  planner_model: "/nfs-stor/chengzhi.cao/models/Qwen2.5-VL-7B-Instruct"
+  # Set trainable: true to enable LoRA fine-tuning on the planner
+  trainable: false
+  load_in_8bit: false
+  load_in_4bit: false       # 4-bit QLoRA
+  # [repro-v6] multi-GPU sharding for large backbones (e.g. Lingshu-32B):
+  # device_map: "auto" + max_memory {0: "36GiB", 1: "24GiB"}  (run with --layout split)
+  device_map: null
+  max_memory: null
+  # [repro-v8] choice questions ("..., A or B?"): pick the option with the
+  # highest likelihood averaged over both option orders (removes position bias)
+  constrained_choice: true
+  # [repro-v9] LoRA adapter for ANSWER generation only (sft_lora.py, trained on
+  # SLAKE train). null = training-free (paper setting). Planning / replanning /
+  # grounding always run with the adapter disabled.
+  answer_adapter: null
+
+  # LoRA config (used only when trainable: true)
+  lora:
+    r: 16
+    lora_alpha: 32
+    target_modules: ["q_proj", "v_proj", "k_proj", "o_proj",
+                     "gate_proj", "up_proj", "down_proj"]
+    lora_dropout: 0.05
+    bias: "none"
+    task_type: "CAUSAL_LM"
+
+# ── Perception Tools ──────────────────────────────────────────────────────────
+tools:
+  # Anatomy segmentation: text -> box (GroundingDINO) -> mask (MedSAM, box prompt)
+  anatomy_segmenter:
+    enabled: true
+    model_path: "/nfs-stor/chengzhi.cao/models/medsam-vit-base"
+    grounder_path: "/nfs-stor/chengzhi.cao/models/grounding-dino-base"
+    device: "cuda"
+    confidence_threshold: 0.5
+    box_source: "vlm+gdino"     # [repro-v2] Qwen2.5-VL grounding first, GroundingDINO fallback
+
+  # Abnormality detection / localization (GroundingDINO)
+  # (paper config listed grounding-dino-tiny; base is used for both detectors)
+  abnormality_detector:
+    enabled: true
+    model_path: "/nfs-stor/chengzhi.cao/models/grounding-dino-base"
+    device: "cuda"
+    box_source: "vlm+gdino"     # [repro-v2]
+    box_threshold: 0.35
+    text_threshold: 0.25
+
+  # Phrase grounding (open-vocabulary localization)
+  phrase_grounder:
+    enabled: true
+    model_path: "/nfs-stor/chengzhi.cao/models/grounding-dino-base"
+    device: "cuda"
+    box_threshold: 0.3
+    text_threshold: 0.25
+
+  # Prompted segmentation (SAM ViT-H with bounding-box prompt)
+  prompted_segmenter:
+    enabled: true
+    model_path: "/nfs-stor/chengzhi.cao/models/sam-vit-huge"
+    grounder_path: "/nfs-stor/chengzhi.cao/models/grounding-dino-base"
+    device: "cuda"
+    box_source: "vlm+gdino"     # [repro-v2]
+
+  # Orientation analyzer (image laterality, AP/PA view)
+  orientation_analyzer:
+    enabled: true
+
+  # [repro-v6] optional separate frozen VLM used for box grounding
+  # (null = re-use the planner model). Dual-backbone example:
+  #   planner_model = Lingshu-7B (medical),  vlm_grounder = Qwen2.5-VL-7B
+  vlm_grounder:
+    model_path: null
+
+  # Maximum tool calls per question (budget B_t in paper)
+  max_tool_calls: 8
+
+# ── [repro-v2] Retrieved answer-format exemplars (training split, text only,
+#    same image excluded; no parameters are updated) ───────────────────────────
+exemplars:
+  enabled: true
+  source_file: "train.json"
+  k: 8
+  # [repro-v4] OPT-IN: add Q/A of visually similar *training* images (nearest
+  # neighbours, same image excluded). Exploits SLAKE cross-split redundancy;
+  # uses training labels non-parametrically -> report separately.
+  visual: false
+
+# ── Spatial Evidence Graph ────────────────────────────────────────────────────
+graph:
+  # Coordinate normalization (anatomical reference)
+  normalize_coords: true
+  epsilon: 1.0e-6             # Numerical stability ε
+
+  # Spatial relation thresholds
+  thresholds:
+    inside: 0.7             # τ_inside : IoU fraction for INSIDE relation
+    near: 0.15              # τ_near   : normalized distance for NEAR relation
+    direction_margin: 0.05  # δ_x / δ_y: uncertainty margin for LEFT/RIGHT/ABOVE/BELOW
+
+# ── Deterministic Executor ────────────────────────────────────────────────────
+executor:
+  # Relations to compute
+  relations: ["containment", "overlap", "direction", "distance", "comparison"]
+
+# ── Evidence Verifier ─────────────────────────────────────────────────────────
+verifier:
+  # Confidence score weights (Eq. 20 in paper)
+  weights:
+    perception: 0.25      # w_p
+    geometric:  0.30      # w_g
+    agreement:  0.20      # w_a
+    completeness: 0.15    # w_c
+    conflict:  -0.10      # w_f  (subtracted)
+
+  # Decision thresholds (Eq. 21)
+  threshold_high: 0.75    # τ_high: answer
+  threshold_low:  0.35    # τ_low : abstain  (between → replan)
+
+  # Tool agreement threshold
+  agreement_threshold: 0.5   # τ_agree: IoU threshold for tool agreement
+
+  # [repro-v5] evidence-gated answering: use the evidence-based answer only if
+  # C >= answer_gate, otherwise the frozen VLM's direct answer. null = always
+  # use the evidence answer (paper behaviour). Selected on the validation split.
+  answer_gate: 0.75        # = tau_high; selected on SLAKE validation (gate sweep)
+
+# ── Datasets ──────────────────────────────────────────────────────────────────
+data:
+  dataset: "slake"          # "slake" | "vqa_rad" | "pathvqa" | "pmc_vqa"
+  data_root: "./data"
+  image_size: [448, 448]    # Resize images to this resolution
+  max_question_length: 128
+  max_answer_length: 64
+  batch_size: 1             # Agent runs sample-by-sample
+  num_workers: 4
+
+  # SLAKE specific
+  slake:
+    root: "/nfs-stor/chengzhi.cao/MedSpaceAgent/data/SLAKE"
+    lang: "en"              # "en" | "zh" | "both"
+    split: "test"           # "train" | "val" | "test"
+
+  # VQA-RAD specific
+  vqa_rad:
+    root: "./data/VQA_RAD"
+    split: "test"
+
+  # PathVQA specific
+  pathvqa:
+    root: "./data/PathVQA"
+    split: "test"
+
+  # PMC-VQA specific
+  pmc_vqa:
+    root: "./data/PMC_VQA"
+    split: "test"
+
+# ── Training (LoRA fine-tuning) ───────────────────────────────────────────────
+training:
+  num_epochs: 3
+  learning_rate: 2.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.03
+  lr_scheduler: "cosine"    # "cosine" | "linear" | "constant"
+  gradient_accumulation_steps: 8
+  max_grad_norm: 1.0
+  save_steps: 500
+  eval_steps: 500
+  logging_steps: 50
+  report_to: "wandb"        # "wandb" | "tensorboard" | "none"
+
+# ── Evaluation ────────────────────────────────────────────────────────────────
+evaluation:
+  metrics:
+    - accuracy              # Closed-ended exact match
+    - bert_score            # Open-ended semantic similarity
+    - bleu                  # BLEU-4
+    - rouge_l               # ROUGE-L
+    - iou                   # Grounding IoU
+    - dice                  # Grounding Dice
+    - aec                   # Answer-Evidence Consistency
+    - gaa                   # Grounded Answer Accuracy
+    - pesr                  # Program Execution Success Rate
+    - tsr                   # Tool Success Rate
+    - ecr                   # Evidence Completion Rate
+  compute_spatial_subsets: true
+  spatial_relations:
+    - location
+    - laterality
+    - direction
+    - containment
+    - overlap
+    - proximity
+    - comparison
+    - counting
