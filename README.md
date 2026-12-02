@@ -27,7 +27,7 @@ Only English questions are used. Knowledge-graph (`kvqa`) questions are excluded
 
 ## 2. Download the models
 
-**Fine-tuned adapters (ours):** [Google Drive](https://drive.google.com/drive/folders/1Kn8sBAiuM9H3zuPNgwSOChVD-16Uv1hr?usp=sharing)
+**Models:** [Google Drive](https://drive.google.com/drive/folders/1Kn8sBAiuM9H3zuPNgwSOChVD-16Uv1hr?usp=sharing)
 
 Put them under `model/` so the SLAKE adapter ends up at `model/SLAKE/adapter/` (likewise `model/VQA-RAD/adapter`, `model/PathVQA/adapter`, `model/PMC-VQA/adapter` if you use those).
 
@@ -110,6 +110,10 @@ python predict_direct.py --model slake --image img.jpg --question "Is the lung h
 ```
 
 `run_direct.sh` wraps the same command for Slurm: `sbatch run_direct.sh slake`.
+
+## Results
+
+MedSpaceAgent reaches an accuracy of 86.4% on SLAKE, 84.1% on VQA-RAD, 75.8% on PathVQA and 67.5% on PMC-VQA.
 
 ## License
 
